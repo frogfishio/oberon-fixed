@@ -1,0 +1,17 @@
+MODULE Main;
+IMPORT Fixed, Fixed.Strings, Text, Con := IO.Console;
+
+(* A controller sends a temperature as 16 bits, 8 of them behind the point: 5952 means 23.25. *)
+PROCEDURE main(): INTEGER;
+VAR f: Fixed.Format; gain, warm, hot, at, status: INTEGER; text: STRING;
+BEGIN
+  ASSERT(Fixed.Make(16, 8, f) = Fixed.Ok);
+  ASSERT(Strings.Parse(f, "1.5", gain, at) = Fixed.Ok);
+  ASSERT(Fixed.Multiply(f, 5952, gain, warm) = Fixed.Ok);
+  ASSERT(Strings.Format(f, warm, text) = Fixed.Ok);
+  status := Con.PrintLine("raw " + Text.FromInt(warm) + " is " + text);
+  status := Fixed.Multiply(f, warm, 4 * 256, hot);        (* 4 * 256 is 4.0 in this format *)
+  IF status # Fixed.Ok THEN status := Con.PrintLine("four times as much: " + Strings.Describe(status)) END;
+  RETURN 0
+END main;
+END Main.

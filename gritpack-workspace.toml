@@ -1,0 +1,44 @@
+schema = 2
+
+[resolution]
+workspace = "prefer-compatible"
+
+[[members]]
+path = "."
+adapter = "native"
+role = "publishable"
+
+[[members]]
+path = "examples"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/small"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/strings"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/controller"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/wide"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/filter"
+adapter = "native"
+role = "tooling"

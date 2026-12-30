@@ -1,0 +1,383 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+(*! Do you exchange numbers with a controller, a sensor or a signal processor that has no REAL, such as Q15, or 16 bits with 8 behind the
+    point? This is it. For money and other decimal numbers take @oberon/decimal: 0.1 cannot be written exactly here. *)
+(** Fixed-point numbers: whole numbers of 2 to 64 bits, of which some stand behind the binary point. With 8 of them behind the point, 5952
+    means 5952 / 256 = 23.25.
+
+    Make a Format once. The numbers themselves are plain INTEGERs, called raw here, just as they come from the device or go to it. Every
+    calculation is done as if with all digits, then rounded once and checked against the size, by the options of the Format. The defaults
+    round to the nearest and refuse what does not fit. MakeWith can do what controllers do instead: round in other ways, stop at the
+    largest number, or drop the bits on top.
+
+    Every call that can fail returns a status, and changes nothing unless that is Ok. To compare two numbers of the same Format, compare
+    the INTEGERs. Nothing here needs a heap. For values of type STRING, and a status in words, see Fixed.Strings. *)
+MODULE Fixed;
+IMPORT Bytes, Math, U := Bits.U64, SYSTEM;
+
+CONST
+  (** Done. All other statuses are errors, and nothing has changed. *)
+  Ok* = 0;
+  (** From Make: there are no such sizes. From all others: Make never succeeded for this Format. *)
+  BadFormat* = 1;
+  (** The result does not fit in the Format, and its option `overflow` is Refuse. *)
+  TooLarge* = 2;
+  (** The divisor is 0. *)
+  DivideByZero* = 3;
+  (** An operand is not a number of its Format, such as 40000 with 16 bits, or a REAL is infinite or not a number. *)
+  BadNumber* = 4;
+  (** From MakeWith: `rounding` or `overflow` is not one of the values below. Call Defaults first. *)
+  InvalidOption* = 5;
+
+  (** From FromText: it is not a number like 23.25, -0.5 or 007. `errorAt` is the place. *)
+  Syntax* = 6;
+  (** From FromText: the part is not inside the array. *)
+  InvalidRange* = 7;
+  (** From ToText: the array is too short for this number. MaxText bytes are always enough. *)
+  NoSpace* = 8;
+
+  (** The most bytes that ToText writes: a minus, a digit, a point and 64 digits. *)
+  MaxText* = 67;                    (* LIMITS.md#fixed-by-the-standard *)
+  (* A text is compared with halves of steps, 2^-65 at the least, and those end after 65 digits. So 65 digits behind the point are kept, and one
+     more that is not 0 if any digit after them is not. *)
+  Kept = 65; Ten = SYSTEM.VAL(UINT64, 10);   (* LIMITS.md#fixed-by-the-standard *)
+
+  (* No two options have the same value, so one in the place of another is an error. *)
+  (** Rounding: to the nearest, and from the middle to the even number. 1.5 and 2.5 steps give 2, -1.5 gives -2. The default. *)
+  HalfEven* = 101;
+  (** Rounding: cut off. 1.9 steps give 1, -1.9 give -1. So does `/` in C. *)
+  TowardZero* = 102;
+  (** Rounding: to the nearest, and from the middle away from zero. 1.5 steps give 2, -1.5 give -2. *)
+  HalfUp* = 103;
+  (** Rounding: to the nearest, and from the middle up. 1.5 steps give 2, -1.5 give -1. This is "add a half, then shift right", as in much
+      code for controllers. *)
+  HalfCeiling* = 104;
+  (** Rounding: down. 1.9 steps give 1, -1.1 give -2. This is a plain shift to the right. *)
+  Floor* = 105;
+  (** Overflow: the call returns TooLarge. The default. *)
+  Refuse* = 201;
+  (** Overflow: take the least or the greatest number of the Format. *)
+  Saturate* = 202;
+  (** Overflow: drop the bits on top, as whole numbers do in most processors. The result then has little to do with the right one. *)
+  Wrap* = 203;
+
+  High = SYSTEM.VAL(UINT64, Math.MinInt);   (* 2^63 *)
+  Zero = SYSTEM.VAL(UINT64, 0); One = SYSTEM.VAL(UINT64, 1);
+  Two32 = 4294967296.0; Two62 = 4611686018427387904.0; Two64 = Two32 * Two32;   (* LIMITS.md#fixed-by-the-standard *)
+  Huge = Two64 * 9007199254740992.0;   (* from 2^117 on, a REAL is a multiple of 2^64 *)
+
+  (* What lies behind the last bit that stays. *)
+  None = 0; Below = 1; Half = 2; Above = 3;
+
+TYPE
+  (** The size of a number, where its point is, and how results are rounded and checked. Make or MakeWith fill it. Assign it as you like. *)
+  Format* = RECORD
+    bits, fraction, rounding, overflow, least, greatest: INTEGER;   (* bits is 0 until Make succeeds *)
+    unsigned: BOOLEAN; scale: REAL                                  (* 2^fraction *)
+  END;
+  (** For MakeWith. Call Defaults, then change what you need.
+
+      `unsigned`: no negative numbers; default FALSE. `rounding`: HalfEven, TowardZero, HalfUp, HalfCeiling or Floor; default HalfEven.
+      `overflow`: Refuse, Saturate or Wrap; default Refuse. *)
+  Options* = RECORD unsigned*: BOOLEAN; rounding*, overflow*: INTEGER END;
+  (* The size of a number without its sign: high * 2^64 + low, and something behind it. *)
+  Wide = RECORD high, low: UINT64; rest: INTEGER END;
+
+(** Set all options to their defaults: signed, HalfEven, Refuse. *)
+PROCEDURE Defaults*(VAR o: Options);
+BEGIN o.unsigned := FALSE; o.rounding := HalfEven; o.overflow := Refuse
+END Defaults;
+
+(** Make a Format like Make, with options. BadFormat or InvalidOption: `f` is unchanged. *)
+PROCEDURE MakeWith*(bits, fraction: INTEGER; o: Options; VAR f: Format): INTEGER;
+VAR status, i: INTEGER;
+BEGIN
+  status := Ok;
+  IF (bits < 2 - ORD(o.unsigned)) OR (bits > 64 - ORD(o.unsigned))   (* LIMITS.md#bits *)
+     OR (fraction < 0) OR (fraction > bits) THEN status := BadFormat   (* LIMITS.md#bits *)
+  ELSIF (o.rounding < HalfEven) OR (o.rounding > Floor) OR (o.overflow < Refuse) OR (o.overflow > Wrap) THEN status := InvalidOption
+  ELSE
+    f.bits := bits; f.fraction := fraction; f.rounding := o.rounding; f.overflow := o.overflow; f.unsigned := o.unsigned;
+    f.greatest := ASR(Math.MaxInt, 64 - ORD(o.unsigned) - bits); f.least := 0;
+    IF ~o.unsigned THEN f.least := -f.greatest - 1 END;
+    f.scale := 1.0; FOR i := 1 TO fraction DO f.scale := f.scale * 2.0 END
+  END
+RETURN status
+END MakeWith;
+
+(** Make a Format for numbers with a sign: `bits` in all, 2 to 64, of which `fraction` stand behind the point, 0 to `bits`. The sign counts as
+    one of the bits, so Q15 is `Make(16, 15, f)` and goes from -1 to a little less than 1. With the defaults of Options.
+    BadFormat if there are no such sizes, also when the two are swapped; then `f` is unchanged. *)
+PROCEDURE Make*(bits, fraction: INTEGER; VAR f: Format): INTEGER;
+VAR o: Options;
+BEGIN Defaults(o)
+RETURN MakeWith(bits, fraction, o, f)
+END Make;
+
+(** The least and the greatest raw number: -32768 and 32767 for 16 bits. Ok or BadFormat. *)
+PROCEDURE Range*(f: Format; VAR least, greatest: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := BadFormat;
+  IF f.bits # 0 THEN least := f.least; greatest := f.greatest; status := Ok END
+RETURN status
+END Range;
+
+PROCEDURE Check(f: Format; a, b: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF f.bits = 0 THEN status := BadFormat
+  ELSIF (a < f.least) OR (a > f.greatest) OR (b < f.least) OR (b > f.greatest) THEN status := BadNumber
+  ELSE status := Ok END
+RETURN status
+END Check;
+
+PROCEDURE Size(a: INTEGER): UINT64;
+VAR size: UINT64;
+BEGIN size := U.FromWord(a); IF a < 0 THEN size := U.WrapSubtract(Zero, size) END
+RETURN size
+END Size;
+
+(* w := size * 2^count, count from 0 to 64. *)
+PROCEDURE Up(size: UINT64; count: INTEGER; VAR w: Wide);
+VAR power: UINT64;
+BEGIN
+  w.rest := None;
+  IF count = 64 THEN w.high := size; w.low := Zero
+  ELSE power := U.FromWord(LSL(1, count)); w.high := U.MultiplyHigh(size, power); w.low := U.WrapMultiply(size, power) END
+END Up;
+
+(* w := w / 2^count, count from 0 to 64. Nothing was behind w before. *)
+PROCEDURE Down(VAR w: Wide; count: INTEGER);
+VAR lost, power: UINT64;
+BEGIN
+  IF count > 0 THEN
+    IF count = 64 THEN lost := w.low; w.low := w.high; w.high := Zero
+    ELSE
+      (* A product with 2^(64 - count) has the bits that stay in its upper half and those that go in its lower half. *)
+      power := U.FromWord(LSL(1, 64 - count)); lost := U.WrapMultiply(w.low, power);
+      w.low := U.WrapAdd(U.MultiplyHigh(w.low, power), U.WrapMultiply(w.high, power)); w.high := U.MultiplyHigh(w.high, power)
+    END;
+    IF lost = Zero THEN w.rest := None ELSIF lost < High THEN w.rest := Below ELSIF lost = High THEN w.rest := Half ELSE w.rest := Above END
+  END
+END Down;
+
+(* Round w, give it its sign, and fit it into the format. *)
+PROCEDURE Settle(f: Format; VAR w: Wide; negative: BOOLEAN; VAR raw: INTEGER): INTEGER;
+VAR status, value: INTEGER; up, fits: BOOLEAN;
+BEGIN
+  status := Ok;
+  IF w.rest # None THEN
+    CASE f.rounding OF
+      HalfEven: up := (w.rest = Above) OR (w.rest = Half) & ODD(U.ToWord(w.low))
+    | TowardZero: up := FALSE
+    | HalfUp: up := w.rest >= Half
+    | HalfCeiling: up := (w.rest = Above) OR (w.rest = Half) & ~negative
+    | Floor: up := negative
+    END;
+    IF up THEN w.low := U.WrapAdd(w.low, One); IF w.low = Zero THEN w.high := U.WrapAdd(w.high, One) END END
+  END;
+  value := U.ToWord(w.low); fits := w.high = Zero;
+  IF negative THEN fits := fits & (w.low <= High); value := U.ToWord(U.WrapSubtract(Zero, w.low))
+  ELSE fits := fits & (w.low < High) END;
+  IF fits & (value >= f.least) & (value <= f.greatest) THEN raw := value
+  ELSIF f.overflow = Refuse THEN status := TooLarge
+  ELSIF f.overflow = Saturate THEN IF negative THEN raw := f.least ELSE raw := f.greatest END
+  ELSE
+    IF f.bits < 64 THEN   (* LIMITS.md#bits *)
+      IF ~f.unsigned & ((f.bits - 1) IN BITS(value)) THEN value := ORD(BITS(value) + {f.bits .. 63})
+      ELSE value := ORD(BITS(value) * {0 .. f.bits - 1}) END
+    END;
+    raw := value
+  END
+RETURN status
+END Settle;
+
+(** The raw number that is nearest to `x`, or the one that the option `rounding` says: 5952 for 23.25 with 8 bits behind the point.
+    Ok, BadFormat, BadNumber or TooLarge. *)
+PROCEDURE FromReal*(f: Format; x: REAL; VAR raw: INTEGER): INTEGER;
+VAR w: Wide; status, whole: INTEGER; size: REAL;
+BEGIN
+  IF f.bits = 0 THEN status := BadFormat
+  ELSIF ~Math.IsFinite(x) THEN status := BadNumber
+  ELSE
+    size := ABS(x) * f.scale; w.high := Zero; w.low := Zero; w.rest := None;   (* exact, or larger than Huge *)
+    IF size >= Huge THEN w.high := One
+    ELSIF size >= Two62 THEN
+      (* A whole number: take it apart into its upper 64 bits and twice 32. *)
+      whole := FLOOR(size / Two64); w.high := U.FromWord(whole); size := size - FLT(whole) * Two64;
+      whole := FLOOR(size / Two32); size := size - FLT(whole) * Two32;
+      w.low := U.WrapAdd(U.FromWord(LSL(whole, 32)), U.FromWord(FLOOR(size)))
+    ELSE
+      whole := FLOOR(size); w.low := U.FromWord(whole); size := size - FLT(whole);
+      IF size > 0.5 THEN w.rest := Above ELSIF size = 0.5 THEN w.rest := Half ELSIF size > 0.0 THEN w.rest := Below END   (* LIMITS.md#fixed-by-the-standard *)
+    END;
+    status := Settle(f, w, x < 0.0, raw)
+  END
+RETURN status
+END FromReal;
+
+(** What a raw number means: 23.25 for 5952 with 8 bits behind the point. Exact up to 53 bits; with more, the nearest REAL.
+    Ok, BadFormat or BadNumber. *)
+PROCEDURE ToReal*(f: Format; raw: INTEGER; VAR x: REAL): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Check(f, raw, raw);
+  IF status = Ok THEN x := FLT(raw) / f.scale END
+RETURN status
+END ToReal;
+
+PROCEDURE IsDigit(ch: INTEGER): BOOLEAN;
+RETURN (ch >= 48) & (ch <= 57)
+END IsDigit;
+
+(** Read a decimal number from a part of an array, such as 23.25: an optional minus, digits, and if there is a point, digits behind it too. A
+    plus, blanks, commas and exponents are not allowed. There may be any number of digits, and all of them count: the exact number is rounded
+    once and checked, by the options of the Format.
+    Ok, BadFormat, InvalidRange, Syntax or TooLarge. For Syntax, `errorAt` is the index in `src` of the first byte that is wrong, or the end of
+    the part if something is missing there; otherwise it is -1. *)
+PROCEDURE FromText*(f: Format; src: ARRAY OF BYTE; part: Bytes.Range; VAR raw, errorAt: INTEGER): INTEGER;
+VAR w: Wide; digits: ARRAY Kept + 1 OF BYTE; i, k, n, first, stop, digit, carry, place, status: INTEGER; whole, next: UINT64;
+    negative, larger, right, more: BOOLEAN;
+BEGIN
+  place := -1;
+  IF f.bits = 0 THEN status := BadFormat
+  ELSIF ~Bytes.ValidRange(LEN(src), part.start, part.count) THEN status := InvalidRange
+  ELSE
+    i := part.start; stop := part.start + part.count;
+    negative := (i < stop) & (src[i] = 45); IF negative THEN INC(i) END;
+    (* The digits before the point, without what is above 2^64: for Wrap the rest is needed, for the others only that it is `larger`. *)
+    whole := Zero; larger := FALSE; first := i;
+    WHILE (i < stop) & IsDigit(src[i]) DO
+      digit := src[i] - 48; next := U.WrapAdd(U.WrapMultiply(whole, Ten), U.FromWord(digit));
+      larger := larger OR (U.MultiplyHigh(whole, Ten) # Zero) OR (next < U.FromWord(digit)); whole := next; INC(i)
+    END;
+    right := i > first; n := 0;
+    IF right & (i < stop) & (src[i] = 46) THEN
+      INC(i); first := i;
+      WHILE (i < stop) & IsDigit(src[i]) DO
+        IF n < Kept THEN digits[n] := src[i] - 48; INC(n) ELSIF src[i] # 48 THEN digits[Kept] := 1 END;
+        INC(i)
+      END;
+      right := i > first
+    END;
+    IF ~right OR (i < stop) THEN status := Syntax; place := i
+    ELSE
+      Up(whole, f.fraction, w); IF larger OR (w.high # Zero) THEN w.high := One END;   (* so that no carry makes it 0 *)
+      FOR i := f.fraction - 1 TO 0 BY -1 DO              (* twice the digits: what is carried out is the next bit *)
+        carry := 0;
+        FOR k := Kept TO 0 BY -1 DO digit := 2 * digits[k] + carry; digits[k] := digit MOD 10; carry := digit DIV 10 END;
+        IF carry = 1 THEN w.low := U.WrapAdd(w.low, U.FromWord(LSL(1, i))) END
+      END;
+      more := FALSE; FOR k := 1 TO Kept DO more := more OR (digits[k] # 0) END;
+      IF digits[0] >= 5 THEN IF more OR (digits[0] > 5) THEN w.rest := Above ELSE w.rest := Half END
+      ELSIF more OR (digits[0] > 0) THEN w.rest := Below END;
+      status := Settle(f, w, negative, raw)
+    END
+  END;
+  errorAt := place                                       (* last, as it may be a field of `part` *)
+RETURN status
+END FromText;
+
+(** Write what a raw number means to the start of `dst`, with all its digits and no zeros behind them: 23.25 for 5952 with 8 bits behind the
+    point. It is always exact, and FromText gives the same raw number again. `written` is the number of bytes, at most MaxText.
+    Ok, BadFormat, BadNumber or NoSpace. *)
+PROCEDURE ToText*(f: Format; raw: INTEGER; VAR dst: ARRAY OF BYTE; VAR written: INTEGER): INTEGER;
+VAR w: Wide; text: ARRAY MaxText OF BYTE; front: ARRAY 20 OF BYTE; status, i, k, n: INTEGER; q: UINT64; ok: BOOLEAN;   (* LIMITS.md#fixed-by-the-standard *)
+BEGIN
+  status := Check(f, raw, raw);
+  IF status = Ok THEN
+    n := 0; IF raw < 0 THEN text[0] := 45; n := 1 END;
+    Up(Size(raw), 64 - f.fraction, w);                   (* now the point is between high and low *)
+    k := 0;
+    REPEAT ok := U.Divide(w.high, Ten, q); front[k] := 48 + U.ToWord(U.WrapSubtract(w.high, U.WrapMultiply(q, Ten))); INC(k); w.high := q UNTIL q = Zero;
+    WHILE k > 0 DO DEC(k); text[n] := front[k]; INC(n) END;
+    IF w.low # Zero THEN
+      text[n] := 46; INC(n);
+      REPEAT text[n] := 48 + U.ToWord(U.MultiplyHigh(w.low, Ten)); INC(n); w.low := U.WrapMultiply(w.low, Ten) UNTIL w.low = Zero
+    END;
+    IF n > LEN(dst) THEN status := NoSpace
+    ELSE FOR i := 0 TO n - 1 DO dst[i] := text[i] END; written := n END
+  END
+RETURN status
+END ToText;
+
+PROCEDURE Sum(f: Format; a, b: INTEGER; minus: BOOLEAN; VAR raw: INTEGER): INTEGER;
+VAR w: Wide; status: INTEGER; x, y: UINT64; negative: BOOLEAN;
+BEGIN
+  status := Check(f, a, b);
+  IF status = Ok THEN
+    x := Size(a); y := Size(b); w.high := Zero; w.rest := None; negative := a < 0;
+    IF negative = ((b < 0) # minus) THEN w.low := U.WrapAdd(x, y); IF w.low < x THEN w.high := One END
+    ELSIF x >= y THEN w.low := U.WrapSubtract(x, y)
+    ELSE w.low := U.WrapSubtract(y, x); negative := ~negative END;
+    status := Settle(f, w, negative, raw)
+  END
+RETURN status
+END Sum;
+
+(** a + b. Nothing is rounded. Ok, BadFormat, BadNumber or TooLarge. *)
+PROCEDURE Add*(f: Format; a, b: INTEGER; VAR raw: INTEGER): INTEGER;
+RETURN Sum(f, a, b, FALSE, raw)
+END Add;
+
+(** a - b. Nothing is rounded. Ok, BadFormat, BadNumber or TooLarge. *)
+PROCEDURE Subtract*(f: Format; a, b: INTEGER; VAR raw: INTEGER): INTEGER;
+RETURN Sum(f, a, b, TRUE, raw)
+END Subtract;
+
+(** a * b, from the full product of up to 128 bits. Ok, BadFormat, BadNumber or TooLarge. To multiply by a plain whole number, use `*`: this
+    takes both numbers with the point of the Format, so 2 is not 2 but 2 steps. *)
+PROCEDURE Multiply*(f: Format; a, b: INTEGER; VAR raw: INTEGER): INTEGER;
+VAR w: Wide; status: INTEGER; x, y: UINT64;
+BEGIN
+  status := Check(f, a, b);
+  IF status = Ok THEN
+    x := Size(a); y := Size(b); w.high := U.MultiplyHigh(x, y); w.low := U.WrapMultiply(x, y); w.rest := None;
+    Down(w, f.fraction); status := Settle(f, w, (a < 0) # (b < 0), raw)
+  END
+RETURN status
+END Multiply;
+
+(* w := w / d, with what is left behind it. d is from 1 to 2^63. *)
+PROCEDURE Over(VAR w: Wide; d: UINT64);
+VAR q, rest: UINT64; i, low: INTEGER; ok: BOOLEAN;
+BEGIN
+  IF w.high = Zero THEN ok := U.Divide(w.low, d, q); rest := U.WrapSubtract(w.low, U.WrapMultiply(q, d)); w.low := q
+  ELSE
+    ok := U.Divide(w.high, d, q); rest := U.WrapSubtract(w.high, U.WrapMultiply(q, d)); w.high := q;
+    low := U.ToWord(w.low); q := Zero;
+    FOR i := 63 TO 0 BY -1 DO                       (* rest < d <= 2^63, so twice the rest and one more fits *)
+      rest := U.WrapAdd(U.WrapAdd(rest, rest), U.FromWord(ORD(i IN BITS(low)))); q := U.WrapAdd(q, q);
+      IF rest >= d THEN rest := U.WrapSubtract(rest, d); q := U.WrapAdd(q, One) END
+    END;
+    w.low := q
+  END;
+  q := U.WrapSubtract(d, rest);
+  IF rest = Zero THEN w.rest := None ELSIF rest < q THEN w.rest := Below ELSIF rest = q THEN w.rest := Half ELSE w.rest := Above END
+END Over;
+
+(** a / b, from a dividend of up to 128 bits. Ok, BadFormat, BadNumber, DivideByZero or TooLarge. *)
+PROCEDURE Divide*(f: Format; a, b: INTEGER; VAR raw: INTEGER): INTEGER;
+VAR w: Wide; status: INTEGER;
+BEGIN
+  status := Check(f, a, b);
+  IF (status = Ok) & (b = 0) THEN status := DivideByZero END;
+  IF status = Ok THEN Up(Size(a), f.fraction, w); Over(w, Size(b)); status := Settle(f, w, (a < 0) # (b < 0), raw) END
+RETURN status
+END Divide;
+
+(** The number `a` of the Format `from` as a number of the Format `to`, rounded and checked by the options of `to`. To calculate with numbers of two
+    Formats, convert one of them first. Ok, BadFormat (either of them), BadNumber or TooLarge. *)
+PROCEDURE Convert*(from: Format; a: INTEGER; to: Format; VAR raw: INTEGER): INTEGER;
+VAR w: Wide; status: INTEGER;
+BEGIN
+  status := Check(from, a, a); IF to.bits = 0 THEN status := BadFormat END;
+  IF status = Ok THEN
+    IF to.fraction >= from.fraction THEN Up(Size(a), to.fraction - from.fraction, w)
+    ELSE Up(Size(a), 0, w); Down(w, from.fraction - to.fraction) END;
+    status := Settle(to, w, a < 0, raw)
+  END
+RETURN status
+END Convert;
+END Fixed.

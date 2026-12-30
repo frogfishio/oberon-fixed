@@ -1,0 +1,19 @@
+MODULE Main;
+IMPORT Fixed, Text, Con := IO.Console;
+
+(* The same as this line of C on the controller, for numbers with 15 of 16 bits behind the point:
+   r = (a * b + 0x4000) >> 15;  and then  r = r > 32767 ? 32767 : r;  *)
+PROCEDURE main(): INTEGER;
+VAR q15: Fixed.Format; o: Fixed.Options; r, status: INTEGER;
+BEGIN
+  Fixed.Defaults(o);
+  o.rounding := Fixed.HalfCeiling;   (* add a half, then shift *)
+  o.overflow := Fixed.Saturate;      (* stop at the largest number *)
+  ASSERT(Fixed.MakeWith(16, 15, o, q15) = Fixed.Ok);
+  ASSERT(Fixed.Multiply(q15, -3, 16384, r) = Fixed.Ok);
+  status := Con.PrintLine("-3 * 0.5 gives " + Text.FromInt(r));
+  ASSERT(Fixed.Multiply(q15, -32768, -32768, r) = Fixed.Ok);
+  status := Con.PrintLine("-1 * -1 gives " + Text.FromInt(r));
+  RETURN 0
+END main;
+END Main.

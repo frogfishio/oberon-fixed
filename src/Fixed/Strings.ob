@@ -1,0 +1,91 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+(** Fixed-point numbers from texts and back, for values of type STRING. They need a heap; a program with `--heap none` can use FromText and
+    ToText of Fixed. *)
+MODULE Fixed.Strings;
+IMPORT Fixed, Bytes;
+
+CONST Run = 65; Room = 3 * (Run + 1) + 3;   (* LIMITS.md#fixed-by-the-standard *)
+
+PROCEDURE IsDigit(ch: CHAR): BOOLEAN;
+RETURN (ch >= "0") & (ch <= "9")
+END IsDigit;
+
+(** The raw number for a decimal number such as 23.25: an optional minus, digits, and if there is a point, digits behind it too. The whole text has
+    to be the number, without blanks. There may be any number of digits, and all of them count: the exact number is rounded once and checked, by the
+    options of the Format.
+    Fixed.Ok, BadFormat, Syntax or TooLarge. Unless it is Ok, `raw` is unchanged. For Syntax, `errorAt` is the place in the text of the first
+    character that is wrong, counted from 0, or LEN(text) if something is missing at the end; otherwise it is -1. *)
+PROCEDURE Parse*(f: Fixed.Format; text: STRING; VAR raw, errorAt: INTEGER): INTEGER;
+VAR data: ARRAY Room OF BYTE; place: ARRAY Room + 1 OF INTEGER; part: Bytes.Range; at, stop, length, others, n, status: INTEGER; behind: BOOLEAN;
+
+  PROCEDURE Put(ch, from: INTEGER);
+  BEGIN data[n] := ch; place[n] := from; INC(n)
+  END Put;
+
+  (* One digit that stands for text[from .. to - 1]: 0 if they are all 0. *)
+  PROCEDURE One(from, to: INTEGER);
+  VAR digit, i: INTEGER;
+  BEGIN
+    digit := 48; FOR i := from TO to - 1 DO IF text[i] # "0" THEN digit := 49 END END;
+    Put(digit, from)
+  END One;
+
+  PROCEDURE Copy(from, to: INTEGER);
+  VAR i: INTEGER;
+  BEGIN FOR i := from TO to - 1 DO Put(ORD(text[i]), i) END
+  END Copy;
+
+BEGIN
+  (* A long run of digits is made short without changing the result. Before the point the last 64 digits count, as 10^64 is a multiple of 2^64, and
+     whether there is more in front. Behind it the first 65 count, as in FromText, and whether there is more after them. The third character that is
+     no digit is a mistake, or one before it was, so what follows does not matter. *)
+  length := LEN(text); at := 0; n := 0; others := 0; behind := FALSE;
+  WHILE (at < length) & (others < 3) DO   (* LIMITS.md#fixed-by-the-standard *)
+    stop := at; WHILE (stop < length) & IsDigit(text[stop]) DO INC(stop) END;
+    IF stop - at <= Run THEN Copy(at, stop)
+    ELSIF behind THEN Copy(at, at + Run); One(at + Run, stop)
+    ELSE One(at, stop - Run + 1); Copy(stop - Run + 1, stop) END;
+    IF stop < length THEN
+      behind := text[stop] = "."; INC(others);
+      IF text[stop] <= 7FX THEN Put(ORD(text[stop]), stop) ELSE Put(0, stop) END;
+      INC(stop)
+    END;
+    at := stop
+  END;
+  place[n] := length; part.start := 0; part.count := n;
+  status := Fixed.FromText(f, data, part, raw, at);
+  IF at >= 0 THEN errorAt := place[at] ELSE errorAt := -1 END
+RETURN status
+END Parse;
+
+(** What a raw number means, with all its digits and no zeros behind them: 23.25 for 5952 with 8 bits behind the point. It is always exact, and Parse
+    gives the same raw number again. For fewer digits, take Fixed.ToReal and format that.
+    Fixed.Ok, BadFormat or BadNumber. Unless it is Ok, `text` is unchanged. *)
+PROCEDURE Format*(f: Fixed.Format; raw: INTEGER; VAR text: STRING): INTEGER;
+VAR data: ARRAY Fixed.MaxText OF BYTE; chars: ARRAY Fixed.MaxText + 1 OF CHAR; status, i, n: INTEGER;
+BEGIN
+  status := Fixed.ToText(f, raw, data, n);
+  IF status = Fixed.Ok THEN
+    FOR i := 0 TO n - 1 DO chars[i] := CHR(data[i]) END; chars[n] := 0X; text := STR(chars)
+  END
+RETURN status
+END Format;
+
+(** What a status of Fixed means, in a few words. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR s: STRING;
+BEGIN
+  IF status = Fixed.Ok THEN s := "no error"
+  ELSIF status = Fixed.BadFormat THEN s := "there is no format with these sizes, or Make was not called"
+  ELSIF status = Fixed.TooLarge THEN s := "the result does not fit in the format"
+  ELSIF status = Fixed.DivideByZero THEN s := "a division by zero"
+  ELSIF status = Fixed.BadNumber THEN s := "an operand is not a number of its format, or is infinite or not a number"
+  ELSIF status = Fixed.InvalidOption THEN s := "there is no such rounding or overflow"
+  ELSIF status = Fixed.Syntax THEN s := "it is not a number like -12.50"
+  ELSIF status = Fixed.InvalidRange THEN s := "the part does not lie inside the array"
+  ELSIF status = Fixed.NoSpace THEN s := "the array is too short for the text"
+  ELSE s := "unknown status" END
+RETURN s
+END Describe;
+END Fixed.Strings.

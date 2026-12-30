@@ -1,0 +1,209 @@
+(* Formats of 2 to 64 bits against whole numbers of any size from @oberon/bignum. The expected result comes from a fraction and the definition of
+   each rounding with a quotient that rounds down. Numbers at the edges are taken in all pairs, others by a generator with a fixed seed. *)
+MODULE Main;
+IMPORT X := Fixed, XS := Fixed.Strings, B := BigNum, U := Bits.U64, Random, SYSTEM, Text;
+
+CONST Untouched = 123456789; Edges = 13;
+
+VAR f: X.Format; o: X.Options; bits, fraction, least, greatest: INTEGER; seed: Random.State; one, two, ten: B.Integer; status, raw: INTEGER;
+
+PROCEDURE Power(n: INTEGER; VAR p: B.Integer);
+BEGIN ASSERT(B.Power(two, n, p) = B.Ok)
+END Power;
+
+(* Are status and raw what n / d gives in this format? *)
+PROCEDURE Right(n, d: B.Integer; f: X.Format; o: X.Options): BOOLEAN;
+VAR low, high, expected: INTEGER; q, r, twice, x, y: B.Integer; middle: BOOLEAN;
+BEGIN
+  IF B.Sign(d) < 0 THEN B.Negate(n, x); B.Negate(d, y) ELSE x := n; y := d END;
+  ASSERT(X.Range(f, low, high) = X.Ok);
+  ASSERT(B.DivMod(x, y, q, r) = B.Ok);                                              (* q is rounded down *)
+  B.Add(r, r, twice); middle := B.Equal(twice, y);
+  IF o.rounding = X.Floor THEN
+  ELSIF o.rounding = X.TowardZero THEN IF (B.Sign(x) < 0) & (B.Sign(r) # 0) THEN B.Add(q, one, q) END
+  ELSIF (B.Compare(twice, y) > 0) OR middle & (o.rounding = X.HalfCeiling) OR middle & (o.rounding = X.HalfUp) & (B.Sign(x) > 0) THEN B.Add(q, one, q)
+  ELSIF middle & (o.rounding = X.HalfEven) THEN
+    ASSERT(B.Modulo(q, two, r) = B.Ok); B.Add(q, r, q)
+  END;
+  B.FromInteger(low, x); B.FromInteger(high, y); expected := Untouched;
+  IF (B.Compare(q, x) >= 0) & (B.Compare(q, y) <= 0) THEN
+    ASSERT(B.ToInteger(q, expected) = B.Ok); middle := status = X.Ok
+  ELSIF o.overflow = X.Refuse THEN middle := status = X.TooLarge
+  ELSE
+    middle := status = X.Ok;
+    IF o.overflow = X.Saturate THEN IF B.Compare(q, x) < 0 THEN expected := low ELSE expected := high END
+    ELSE
+      B.Subtract(y, x, y); B.Add(y, one, y); B.Subtract(q, x, q); ASSERT(B.Modulo(q, y, q) = B.Ok); B.Add(q, x, q);
+      ASSERT(B.ToInteger(q, expected) = B.Ok)
+    END
+  END
+RETURN middle & (raw = expected)
+END Right;
+
+PROCEDURE Pair(a, b: INTEGER);
+VAR x, y, z, unit: B.Integer;
+BEGIN
+  B.FromInteger(a, x); B.FromInteger(b, y); Power(fraction, unit);
+  raw := Untouched; status := X.Add(f, a, b, raw); B.Add(x, y, z); ASSERT(Right(z, one, f, o));   (* a sum *)
+  raw := Untouched; status := X.Subtract(f, a, b, raw); B.Subtract(x, y, z); ASSERT(Right(z, one, f, o));   (* a difference *)
+  raw := Untouched; status := X.Multiply(f, a, b, raw); B.Multiply(x, y, z); ASSERT(Right(z, unit, f, o));   (* a product *)
+  raw := Untouched; status := X.Divide(f, a, b, raw); B.Multiply(x, unit, z);
+  IF b = 0 THEN ASSERT((status = X.DivideByZero) & (raw = Untouched)) ELSE ASSERT(Right(z, y, f, o)) END   (* a quotient *)
+END Pair;
+
+(* A finite REAL is significand * 2^exponent. *)
+PROCEDURE Parts(x: REAL; VAR significand: B.Integer; VAR exponent: INTEGER);
+VAR word, s: INTEGER;
+BEGIN
+  word := U.ToWord(SYSTEM.VAL(UINT64, x)); s := word MOD LSL(1, 52); exponent := ASR(word, 52) MOD 2048;
+  IF exponent = 0 THEN exponent := 1 ELSE INC(s, LSL(1, 52)) END;
+  DEC(exponent, 1075); IF word < 0 THEN s := -s END; B.FromInteger(s, significand)
+END Parts;
+
+PROCEDURE FromReal(x: REAL);
+VAR n, d: B.Integer; exponent: INTEGER;
+BEGIN
+  raw := Untouched; status := X.FromReal(f, x, raw);
+  Parts(x, n, exponent); INC(exponent, fraction); d := one;
+  IF exponent >= 0 THEN Power(exponent, d); B.Multiply(n, d, n); d := one ELSE Power(-exponent, d) END;
+  ASSERT(Right(n, d, f, o))   (* from a REAL *)
+END FromReal;
+
+(* Is x the REAL nearest to a / 2^fraction, and the even one of two? Its distance is at most half a step of the REALs there. *)
+PROCEDURE ToReal(a: INTEGER);
+VAR n, m, step, distance: B.Integer; exponent, order: INTEGER; x: REAL;
+BEGIN
+  ASSERT(X.ToReal(f, a, x) = X.Ok); Parts(x, m, exponent); INC(exponent, fraction); B.FromInteger(a, n);
+  IF exponent < 0 THEN
+    Power(-exponent, step); B.Multiply(n, step, n); ASSERT(B.Equal(n, m))   (* exactly this REAL *)
+  ELSE
+    Power(exponent, step); B.Multiply(m, step, distance); B.Subtract(n, distance, distance); B.Abs(distance, distance); B.Add(distance, distance, distance);
+    order := B.Compare(distance, step); ASSERT(B.Modulo(m, two, m) = B.Ok);
+    ASSERT((order < 0) OR (order = 0) & (B.Sign(m) = 0))   (* the nearest REAL *)
+  END
+END ToReal;
+
+PROCEDURE Between(low, high: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN ASSERT(Random.Below(seed, high - low + 1, n))
+RETURN low + n
+END Between;
+
+(* A number of the format, of any length. *)
+PROCEDURE Draw(): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  n := ASR(Random.Next(seed), Between(63 - bits + ORD(~o.unsigned), 62));
+  IF ~o.unsigned & (Between(0, 1) = 0) THEN n := -n END
+RETURN n
+END Draw;
+
+PROCEDURE Edge(i: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  CASE i OF
+    0: n := least | 1: n := least + 1 | 2: n := greatest | 3: n := greatest - 1 | 4: n := 0 | 5: n := 1 | 6: n := 3
+  | 7: n := greatest DIV 2 | 8: n := greatest DIV 2 + 1 | 9: n := greatest DIV 3 | 10: n := least DIV 2 | 11: n := -1 | 12: n := least DIV 2 + 1
+  END;
+  IF n < least THEN n := least ELSIF n > greatest THEN n := greatest END
+RETURN n
+END Edge;
+
+PROCEDURE Make;
+BEGIN
+  ASSERT(X.MakeWith(bits, fraction, o, f) = X.Ok); ASSERT(X.Range(f, least, greatest) = X.Ok)
+END Make;
+
+PROCEDURE Some;
+VAR to: X.Format; other: X.Options; n, unit, d: B.Integer; a, p, i, e: INTEGER;
+BEGIN
+  FOR i := 1 TO 3 DO Pair(Draw(), Draw()); ToReal(Draw()) END;
+  (* Exact middles, and the numbers beside them. *)
+  IF (fraction > 1) & (bits > fraction + 2) THEN
+    a := 2 * Between(0, 1) + 1; FOR i := -1 TO 1 DO Pair(LSL(a, fraction - 1) + i, 1); Pair(LSL(1, fraction - 1) + i, a) END
+  END;
+  (* REALs of every size, from far too small to far too large. *)
+  FOR i := 0 TO 1 DO
+    IF i = 0 THEN e := Between(1015 - fraction, 1095 - fraction) ELSE e := Between(0, 2046) END;
+    FromReal(SYSTEM.VAL(REAL, U.FromWord(LSL(Between(0, 1), 63) + LSL(e, 52) + Between(0, LSL(1, 52) - 1))))
+  END;
+  FromReal(FLT(Draw()) / FLT(LSL(1, fraction DIV 2)));
+  other := o; other.rounding := Between(X.HalfEven, X.Floor); other.overflow := Between(X.Refuse, X.Wrap); other.unsigned := Between(0, 1) = 0;
+  i := Between(2, 63); p := Between(0, i); ASSERT(X.MakeWith(i, p, other, to) = X.Ok);
+  a := Draw(); raw := Untouched; status := X.Convert(f, a, to, raw);
+  B.FromInteger(a, n); Power(p, unit); B.Multiply(n, unit, n); Power(fraction, d); ASSERT(Right(n, d, to, other))   (* a conversion *)
+END Some;
+
+(* A text is `whole` digits and `behind` digits, with a few zeros between them now and then. It is n / 10^behind. *)
+PROCEDURE Digits(count: INTEGER; VAR text: STRING; VAR n: B.Integer);
+VAR k, d: INTEGER; x: B.Integer; zeros: BOOLEAN;
+BEGIN
+  zeros := Between(0, 3) = 0;
+  FOR k := 1 TO count DO
+    d := Between(0, 9); IF zeros & (Between(0, 7) # 0) THEN d := 0 END;
+    text := text + Text.FromInt(d); B.Multiply(n, ten, n); B.FromInteger(d, x); B.Add(n, x, n)
+  END
+END Digits;
+
+PROCEDURE FromText(text: STRING; n, d: B.Integer);
+VAR at: INTEGER; unit: B.Integer;
+BEGIN
+  Power(fraction, unit); B.Multiply(n, unit, unit);
+  raw := Untouched; status := XS.Parse(f, text, raw, at); ASSERT(Right(unit, d, f, o) & (at = -1))   (* from a text *)
+END FromText;
+
+PROCEDURE Texts;
+VAR text, longer: STRING; n, d, x: B.Integer; g: X.Format; whole, behind, a, k, digits, at: INTEGER; bytes: ARRAY X.MaxText OF BYTE; minus: BOOLEAN;
+BEGIN
+  (* Any digits: mostly about as many as the format has, sometimes many more. *)
+  CASE Between(0, 9) OF 0: whole := Between(60, 200) | 1: whole := Between(17, 25) | 2 .. 9: whole := Between(1, (bits - fraction) * 3 DIV 10 + 2) END;
+  CASE Between(0, 9) OF 0: behind := Between(60, 200) | 1: behind := 0 | 2 .. 9: behind := Between(1, fraction * 3 DIV 10 + 3) END;
+  text := ""; minus := Between(0, 1) = 0; IF minus THEN text := "-" END;
+  B.FromInteger(0, n); Digits(whole, text, n); IF behind > 0 THEN text := text + "."; Digits(behind, text, n) END;
+  ASSERT(B.Power(ten, behind, d) = B.Ok); IF minus THEN B.Negate(n, n) END;
+  FromText(text, n, d);
+  (* A number written down is exact, and comes back. *)
+  a := Draw(); ASSERT(X.ToText(f, a, bytes, k) = X.Ok); ASSERT(XS.Format(f, a, text) = X.Ok); ASSERT(LEN(text) = k);
+  B.FromInteger(0, n); digits := 0; minus := FALSE;
+  FOR k := 0 TO LEN(text) - 1 DO
+    ASSERT(ORD(text[k]) = bytes[k]);
+    IF text[k] = "-" THEN minus := TRUE
+    ELSIF text[k] = "." THEN digits := LEN(text) - 1 - k; ASSERT(text[LEN(text) - 1] # "0")
+    ELSE B.Multiply(n, ten, n); B.FromInteger(ORD(text[k]) - 48, x); B.Add(n, x, n) END
+  END;
+  ASSERT(minus = (a < 0)); IF minus THEN B.Negate(n, n) END;
+  Power(fraction, d); B.Multiply(n, d, n); ASSERT(B.Power(ten, digits, d) = B.Ok); B.FromInteger(a, x); B.Multiply(d, x, d); ASSERT(B.Equal(n, d));   (* exact *)
+  ASSERT((XS.Parse(f, text, raw, at) = X.Ok) & (raw = a));   (* there and back *)
+  (* The middle of two steps, and a very little beside it. *)
+  IF bits < 62 THEN
+    ASSERT(X.Make(bits + 2, fraction + 1, g) = X.Ok); a := 2 * Draw() + 1; ASSERT(XS.Format(g, a, text) = X.Ok);
+    B.FromInteger(a, n); Power(fraction + 1, d); FromText(text, n, d);
+    longer := text + "00000000000000000000000000000000000000000000000000000000000000000000000000001";
+    ASSERT(B.Power(ten, LEN(longer), x) = B.Ok); B.Multiply(n, x, n); B.Multiply(d, x, d); IF a < 0 THEN B.Subtract(n, one, n) ELSE B.Add(n, one, n) END;
+    FromText(longer, n, d)
+  END
+END Texts;
+
+PROCEDURE main(): INTEGER;
+VAR i, k, round: INTEGER;
+BEGIN
+  B.FromInteger(1, one); B.FromInteger(2, two); B.FromInteger(10, ten); Random.Seed(seed, 20261227);
+  (* All pairs of edges, in the sizes that a border runs through. *)
+  FOR k := 0 TO 9 DO
+    X.Defaults(o); bits := 64; fraction := 0;
+    CASE k OF 0: fraction := 64 | 1: fraction := 63 | 2: fraction := 32 | 3: bits := 64 | 4: bits := 63; o.unsigned := TRUE; fraction := 63
+    | 5: bits := 63; fraction := 1 | 6: bits := 33; fraction := 31 | 7: bits := 32; fraction := 31 | 8: bits := 32; o.unsigned := TRUE; fraction := 16
+    | 9: bits := 62; o.unsigned := TRUE; fraction := 62 END;
+    FOR round := 0 TO 14 DO
+      o.rounding := X.HalfEven + round MOD 5; o.overflow := X.Refuse + round MOD 3; Make;
+      FOR i := 0 TO Edges - 1 DO ToReal(Edge(i)); FromReal(FLT(Edge(i)) / FLT(LSL(1, fraction DIV 2))) END;
+      FOR i := 0 TO Edges * Edges - 1 DO Pair(Edge(i DIV Edges), Edge(i MOD Edges)) END
+    END
+  END;
+  FOR round := 1 TO 6000 DO
+    X.Defaults(o); o.unsigned := Between(0, 2) = 0; o.rounding := Between(X.HalfEven, X.Floor); o.overflow := Between(X.Refuse, X.Wrap);
+    bits := Between(2, 64 - ORD(o.unsigned)); fraction := Between(0, bits); Make; Some; Texts
+  END
+RETURN 0
+END main;
+END Main.

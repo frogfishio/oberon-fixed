@@ -1,0 +1,84 @@
+(* Texts as values of type STRING. What Parse says has to be what FromText says for the same bytes: Parse shortens long runs of digits, FromText does
+   not. *)
+MODULE Main;
+IMPORT X := Fixed, S := Fixed.Strings, Bytes, Random, Text;
+
+CONST Untouched = 123456789; Most = 900; Alphabet = "0123456789-.+ eé";
+
+VAR f, never: X.Format; o: X.Options; seed: Random.State; raw, at: INTEGER;
+
+PROCEDURE Below(bound: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN ASSERT(Random.Below(seed, bound, n))
+RETURN n
+END Below;
+
+PROCEDURE Same(text: STRING; VAR status: INTEGER);
+VAR data: ARRAY Most OF BYTE; part: Bytes.Range; i, other, place: INTEGER;
+BEGIN
+  FOR i := 0 TO LEN(text) - 1 DO IF text[i] < 80X THEN data[i] := ORD(text[i]) ELSE data[i] := 200 END END;
+  part.count := LEN(text); other := Untouched; raw := Untouched;
+  status := X.FromText(f, data, part, other, place);
+  ASSERT(S.Parse(f, text, raw, at) = status); ASSERT((raw = other) & (at = place));   (* the same *)
+  ASSERT((status = X.Ok) # (raw = Untouched)); ASSERT((status = X.Syntax) = (at >= 0))
+END Same;
+
+(* Texts of a few runs, short and long, with characters between them that may be wrong. *)
+PROCEDURE Many;
+VAR round, run, runs, k, n, status, right, wrong, bits: INTEGER; text, piece: STRING; digit: INTEGER;
+BEGIN
+  right := 0; wrong := 0;
+  FOR round := 1 TO 6000 DO
+    X.Defaults(o); o.unsigned := Below(2) = 0; o.rounding := X.HalfEven + Below(5); o.overflow := X.Refuse + Below(3);
+    bits := 2 + Below(62); ASSERT(X.MakeWith(bits, Below(bits + 1), o, f) = X.Ok);
+    text := ""; IF Below(3) = 0 THEN text := "-" END;
+    runs := 1 + Below(2); IF Below(6) = 0 THEN runs := 1 + Below(5) END;
+    FOR run := 1 TO runs DO
+      IF run > 1 THEN
+        IF Below(5) > 0 THEN text := text + "." ELSE ASSERT(Text.Substr(Alphabet, Below(LEN(Alphabet)), 1, piece)); text := text + piece END
+      END;
+      CASE Below(4) OF 0: n := 62 + Below(6) | 1: n := Below(160) | 2, 3: n := Below(6) END;
+      digit := Below(12); ASSERT(Text.Repeat(Text.FromInt(digit MOD 10), n, piece)); text := text + piece;   (* the same digit again and again, *)
+      k := Below(4); WHILE k > 0 DO text := text + Text.FromInt(Below(10)); DEC(k) END                       (* and some others *)
+    END;
+    Same(text, status); IF status = X.Syntax THEN INC(wrong) ELSE INC(right) END
+  END;
+  ASSERT((right > 1000) & (wrong > 500))
+END Many;
+
+PROCEDURE Says(number: INTEGER; right: STRING);
+VAR text: STRING;
+BEGIN ASSERT((S.Format(f, number, text) = X.Ok) & (text = right))
+END Says;
+
+PROCEDURE main(): INTEGER;
+VAR i, k: INTEGER; text, long: STRING; status: INTEGER;
+BEGIN
+  Random.Seed(seed, 20261230);
+  ASSERT(X.Make(16, 8, f) = X.Ok);
+  ASSERT((S.Parse(f, "23.25", raw, at) = X.Ok) & (raw = 5952) & (at = -1)); Says(5952, "23.25"); Says(-1, "-0.00390625"); Says(0, "0");
+  text := "kept"; ASSERT((S.Format(f, 40000, text) = X.BadNumber) & (text = "kept") & (S.Format(never, 0, text) = X.BadFormat) & (text = "kept"));
+  ASSERT((S.Parse(never, "1", raw, at) = X.BadFormat) & (at = -1) & (raw = 5952));
+  Same("", status); Same("é", status); ASSERT((status = X.Syntax) & (at = 0)); Same("12é4", status); ASSERT(at = 2); Same("1.2.3.4.5.6.7.8", status); ASSERT(at = 3);
+  (* Long texts: the place of a mistake far behind, and one digit that matters at the very end. *)
+  ASSERT(Text.Repeat("0", 100000, long));
+  ASSERT((S.Parse(f, long + "5." + long + "x", raw, at) = X.Syntax) & (at = 200002));
+  ASSERT((S.Parse(f, long + "5." + long, raw, at) = X.Ok) & (raw = 1280)); ASSERT((S.Parse(f, "1" + long, raw, at) = X.TooLarge) & (raw = 1280));
+  ASSERT((S.Parse(f, "0.001953125" + long, raw, at) = X.Ok) & (raw = 0)); ASSERT((S.Parse(f, "0.001953125" + long + "1", raw, at) = X.Ok) & (raw = 1));   (* the last digit *)
+  (* 3 * 2^-65 has 65 digits behind the point and is one step and a half: all 65 count. *)
+  ASSERT(X.Make(64, 64, f) = X.Ok);
+  ASSERT((S.Parse(f, "0.00000000000000000008131516293641283255055896006524562835693359375", raw, at) = X.Ok) & (raw = 2));   (* digit 65 *)
+  (* A character that would be the digit 5 if it were cut to a byte. *)
+  ASSERT(X.Make(16, 8, f) = X.Ok); raw := Untouched; ASSERT((S.Parse(f, "1" + STR(CHR(256 + 53)), raw, at) = X.Syntax) & (at = 1) & (raw = Untouched));   (* no byte *)
+  ASSERT((S.Describe(X.NoSpace) = "the array is too short for the text") & (S.Describe(X.InvalidRange) = "the part does not lie inside the array"));   (* no space *)
+  ASSERT((S.Describe(X.Syntax) = "it is not a number like -12.50") & (S.Describe(X.InvalidOption) = "there is no such rounding or overflow"));
+  ASSERT((S.Describe(X.BadNumber) = "an operand is not a number of its format, or is infinite or not a number") & (S.Describe(X.DivideByZero) = "a division by zero"));
+  ASSERT((S.Describe(X.BadFormat) = "there is no format with these sizes, or Make was not called") & (S.Describe(X.Ok) = "no error"));
+  Many;
+  FOR i := 0 TO 8 DO
+    ASSERT(S.Describe(i) # S.Describe(-1)); FOR k := 0 TO i - 1 DO ASSERT(S.Describe(i) # S.Describe(k)) END
+  END;
+  ASSERT((S.Describe(9) = "unknown status") & (S.Describe(X.TooLarge) = "the result does not fit in the format"))
+RETURN 0
+END main;
+END Main.

@@ -1,0 +1,208 @@
+(* Results worked out by hand, and everything that is refused. This program also runs without a heap. *)
+MODULE Main;
+IMPORT X := Fixed, Bytes, Math, U := Bits.U64, SYSTEM;
+
+CONST Untouched = 123456789;
+
+VAR f, q15, never: X.Format; o: X.Options; raw, least, greatest: INTEGER; x, infinite: REAL;
+
+(* 16 bits, 8 behind the point: 23.25 is 5952, 1.5 is 384. *)
+PROCEDURE Temperature;
+BEGIN
+  ASSERT(X.Make(16, 8, f) = X.Ok);
+  ASSERT((X.FromReal(f, 23.25, raw) = X.Ok) & (raw = 5952));
+  ASSERT((X.Multiply(f, 5952, 384, raw) = X.Ok) & (raw = 8928));
+  ASSERT((X.ToReal(f, 8928, x) = X.Ok) & (x = 34.875));
+  ASSERT((X.Divide(f, 8928, 384, raw) = X.Ok) & (raw = 5952));
+  ASSERT((X.Add(f, 5952, 384, raw) = X.Ok) & (raw = 6336));
+  ASSERT((X.Subtract(f, 384, 5952, raw) = X.Ok) & (raw = -5568));
+  raw := Untouched; ASSERT((X.Multiply(f, 8928, 1024, raw) = X.TooLarge) & (raw = Untouched))
+END Temperature;
+
+PROCEDURE Rounded(rounding, plus, minus: INTEGER);
+BEGIN
+  o.rounding := rounding; ASSERT(X.MakeWith(16, 15, o, f) = X.Ok);
+  ASSERT((X.Multiply(f, 3, 16384, raw) = X.Ok) & (raw = plus));      (* 1.5 steps *)
+  ASSERT((X.Multiply(f, -3, 16384, raw) = X.Ok) & (raw = minus))     (* -1.5 steps *)
+END Rounded;
+
+PROCEDURE Options;
+BEGIN
+  X.Defaults(o);
+  Rounded(X.HalfEven, 2, -2); Rounded(X.TowardZero, 1, -1); Rounded(X.HalfUp, 2, -2); Rounded(X.HalfCeiling, 2, -1); Rounded(X.Floor, 1, -2);
+  o.overflow := X.Saturate; ASSERT(X.MakeWith(16, 15, o, f) = X.Ok);
+  ASSERT((X.Multiply(f, -32768, -32768, raw) = X.Ok) & (raw = 32767));
+  ASSERT((X.Add(f, -30000, -30000, raw) = X.Ok) & (raw = -32768));
+  o.overflow := X.Wrap; ASSERT(X.MakeWith(16, 15, o, f) = X.Ok);
+  ASSERT((X.Multiply(f, -32768, -32768, raw) = X.Ok) & (raw = -32768));
+  ASSERT((X.Add(f, 30000, 30000, raw) = X.Ok) & (raw = -5536));
+  (* The product is 2^65 - 1. Half of it is half a step below 2^64, and rounding carries through all 64 bits. *)
+  raw := Untouched; ASSERT(X.Make(64, 1, f) = X.Ok); ASSERT(X.Multiply(f, 253921, 145295143558111, raw) = X.TooLarge);   (* the last carry *)
+  ASSERT(raw = Untouched)
+END Options;
+
+PROCEDURE NoFormat(bits, fraction: INTEGER);
+BEGIN
+  f := q15; ASSERT(X.Make(bits, fraction, f) = X.BadFormat);
+  ASSERT((X.Range(f, least, greatest) = X.Ok) & (greatest = 32767))   (* f is what it was *)
+END NoFormat;
+
+PROCEDURE NoOption(rounding, overflow: INTEGER);
+BEGIN
+  o.rounding := rounding; o.overflow := overflow; f := q15; ASSERT(X.MakeWith(8, 4, o, f) = X.InvalidOption);
+  ASSERT((X.Range(f, least, greatest) = X.Ok) & (greatest = 32767))
+END NoOption;
+
+(* No call takes this pair of a format and a number, and none touches its result. *)
+PROCEDURE Refused(f: X.Format; a, status: INTEGER);
+BEGIN
+  raw := Untouched; x := 0.5;
+  ASSERT(X.Add(f, a, 0, raw) = status); ASSERT(X.Add(f, 0, a, raw) = status); ASSERT(X.Subtract(f, a, 0, raw) = status);
+  ASSERT(X.Multiply(f, a, 0, raw) = status); ASSERT(X.Multiply(f, 0, a, raw) = status);
+  ASSERT(X.Divide(f, a, 1, raw) = status); ASSERT(X.Divide(f, 1, a, raw) = status);
+  ASSERT(X.Convert(f, a, q15, raw) = status); ASSERT(X.ToReal(f, a, x) = status);
+  ASSERT((raw = Untouched) & (x = 0.5))
+END Refused;
+
+PROCEDURE Sizes;
+VAR i: INTEGER;
+BEGIN
+  ASSERT(X.Make(16, 15, q15) = X.Ok);
+  NoFormat(0, 0); NoFormat(1, 0); NoFormat(65, 0); NoFormat(-16, 0); NoFormat(16, -1); NoFormat(15, 16);
+  ASSERT((X.Make(64, 64, f) = X.Ok) & (X.Range(f, least, greatest) = X.Ok) & (least = Math.MinInt) & (greatest = Math.MaxInt));
+  ASSERT((X.Make(2, 0, f) = X.Ok) & (X.Range(f, least, greatest) = X.Ok) & (least = -2) & (greatest = 1));
+  X.Defaults(o); o.unsigned := TRUE;
+  ASSERT((X.MakeWith(1, 0, o, f) = X.Ok) & (X.Range(f, least, greatest) = X.Ok) & (least = 0) & (greatest = 1));
+  ASSERT((X.MakeWith(63, 0, o, f) = X.Ok) & (X.Range(f, least, greatest) = X.Ok) & (least = 0) & (greatest = Math.MaxInt));
+  ASSERT(X.MakeWith(64, 0, o, f) = X.BadFormat);
+  NoOption(X.HalfEven, X.Floor); NoOption(0, X.Refuse); NoOption(X.HalfEven, 0); NoOption(X.Refuse, X.HalfEven); NoOption(X.Floor + 1, X.Refuse); NoOption(X.Floor, X.Wrap + 1);
+  Refused(q15, 32768, X.BadNumber); Refused(q15, -32769, X.BadNumber); Refused(q15, Math.MinInt, X.BadNumber);
+  Refused(never, 0, X.BadFormat);
+  raw := Untouched; least := Untouched; greatest := Untouched;
+  ASSERT((X.Range(never, least, greatest) = X.BadFormat) & (least = Untouched) & (greatest = Untouched));
+  ASSERT(X.Convert(q15, 1, never, raw) = X.BadFormat); ASSERT(X.FromReal(never, 0.5, raw) = X.BadFormat);
+  ASSERT(X.Divide(q15, 1, 0, raw) = X.DivideByZero);
+  (* Infinite, and not a number. *)
+  X.Defaults(o); o.overflow := X.Saturate; ASSERT(X.MakeWith(8, 4, o, f) = X.Ok);
+  FOR i := 0 TO 2 DO
+    infinite := SYSTEM.VAL(REAL, U.FromWord(LSL(2047 + 2048 * (i MOD 2), 52) + i DIV 2));
+    ASSERT(X.FromReal(f, infinite, raw) = X.BadNumber)
+  END;
+  ASSERT(raw = Untouched)
+END Sizes;
+
+PROCEDURE Is(text: ARRAY OF BYTE; status, right, place: INTEGER);
+VAR part: Bytes.Range; at: INTEGER;
+BEGIN
+  part.start := 0; part.count := LEN(text); raw := Untouched; at := Untouched;
+  ASSERT(X.FromText(f, text, part, raw, at) = status); ASSERT((raw = right) & (at = place))   (* from a text *)
+END Is;
+
+PROCEDURE Says(number: INTEGER; text: ARRAY OF BYTE);
+VAR dst: ARRAY X.MaxText OF BYTE; i, n: INTEGER;
+BEGIN
+  ASSERT(X.ToText(f, number, dst, n) = X.Ok); ASSERT(n = LEN(text)); FOR i := 0 TO n - 1 DO ASSERT(dst[i] = text[i]) END   (* to a text *)
+END Says;
+
+(* 2^-64 has 64 digits behind the point: 5^64 with zeros in front. *)
+PROCEDURE Texts;
+VAR dst, src: ARRAY 8 OF BYTE; part: Bytes.Range; i, n, at: INTEGER;
+BEGIN
+  ASSERT(X.Make(16, 8, f) = X.Ok);
+  Is("23.25"::bytes, X.Ok, 5952, -1); Is("-23.25"::bytes, X.Ok, -5952, -1); Is("007"::bytes, X.Ok, 1792, -1); Is("-0"::bytes, X.Ok, 0, -1);
+  Is("127.998"::bytes, X.Ok, 32767, -1); Is("127.998046875"::bytes, X.TooLarge, Untouched, -1); Is("-128.001953125"::bytes, X.Ok, -32768, -1);
+  Is("-128.001953126"::bytes, X.TooLarge, Untouched, -1); Is("0.001953125"::bytes, X.Ok, 0, -1); Is("0.00195312500000000000000000000000000000000000000000000000000000000000000000000001"::bytes, X.Ok, 1, -1);   (* every digit counts *)
+  Is("0.005859375"::bytes, X.Ok, 2, -1); Is("18446744073709551616"::bytes, X.TooLarge, Untouched, -1); Is("340282366920938463463374607431768211456"::bytes, X.TooLarge, Untouched, -1);
+  Is("18446744073709551617"::bytes, X.TooLarge, Untouched, -1);   (* 2^64 + 1 is not 1 *)
+  Is(""::bytes, X.Syntax, Untouched, 0); Is("-"::bytes, X.Syntax, Untouched, 1); Is("."::bytes, X.Syntax, Untouched, 0); Is("1."::bytes, X.Syntax, Untouched, 2);
+  Is("-.5"::bytes, X.Syntax, Untouched, 1); Is("+1"::bytes, X.Syntax, Untouched, 0); Is("1e3"::bytes, X.Syntax, Untouched, 1); Is("1.5.2"::bytes, X.Syntax, Untouched, 3);
+  Is("1,5"::bytes, X.Syntax, Untouched, 1); Is(" 1"::bytes, X.Syntax, Untouched, 0); Is("1.5 "::bytes, X.Syntax, Untouched, 3); Is("--1"::bytes, X.Syntax, Untouched, 1);
+  Is("99999999999999999999x"::bytes, X.Syntax, Untouched, 20);
+  Says(5952, "23.25"::bytes); Says(-1, "-0.00390625"::bytes); Says(0, "0"::bytes); Says(-32768, "-128"::bytes); Says(32767, "127.99609375"::bytes);
+  ASSERT(X.Make(64, 0, f) = X.Ok); Says(Math.MinInt, "-9223372036854775808"::bytes); Is("-9223372036854775808"::bytes, X.Ok, Math.MinInt, -1);
+  Is("9223372036854775807.4"::bytes, X.Ok, Math.MaxInt, -1); Is("9223372036854775807.5"::bytes, X.TooLarge, Untouched, -1);
+  ASSERT(X.Make(64, 64, f) = X.Ok); Says(Math.MinInt, "-0.5"::bytes); Is("-0.5"::bytes, X.Ok, Math.MinInt, -1);
+  Is("18446744073709551615.99999999999999999999999"::bytes, X.TooLarge, Untouched, -1);   (* the carry must not make it 0 *)
+  Says(-1, "-0.0000000000000000000542101086242752217003726400434970855712890625"::bytes);   (* 67 bytes *)
+  Is("0.0000000000000000000271050543121376108501863200217485427856445312500"::bytes, X.Ok, 0, -1);    (* half a step *)
+  Is("0.00000000000000000002710505431213761085018632002174854278564453125001"::bytes, X.Ok, 1, -1);   (* and a little more *)
+  X.Defaults(o); o.overflow := X.Wrap; ASSERT(X.MakeWith(8, 0, o, f) = X.Ok);
+  Is("18446744073709551619"::bytes, X.Ok, 3, -1); Is("-340282366920938463463374607431768211461"::bytes, X.Ok, -5, -1);   (* the bits on top are dropped *)
+  o.overflow := X.Saturate; o.unsigned := TRUE; ASSERT(X.MakeWith(8, 0, o, f) = X.Ok);
+  Is("18446744073709551619"::bytes, X.Ok, 255, -1); Is("-1"::bytes, X.Ok, 0, -1); Is("256"::bytes, X.Ok, 255, -1);
+  (* Parts of arrays, and arrays that are too short. *)
+  ASSERT(X.Make(16, 8, f) = X.Ok); FOR i := 0 TO 7 DO src[i] := 49 + i; dst[i] := 7 END;   (* 12345678 *)
+  part.start := 1; part.count := 2; ASSERT((X.FromText(f, src, part, raw, at) = X.Ok) & (raw = 23 * 256) & (at = -1)); src[4] := 45; raw := Untouched;
+  part.start := 3; part.count := 4; ASSERT((X.FromText(f, src, part, raw, at) = X.Syntax) & (at = 4));   (* counted in the array *)
+  part.start := 8; part.count := 0; ASSERT((X.FromText(f, src, part, raw, at) = X.Syntax) & (at = 8));
+  part.start := 5; part.count := 4; ASSERT((X.FromText(f, src, part, raw, at) = X.InvalidRange) & (at = -1));
+  part.start := Math.MaxInt; part.count := Math.MaxInt; ASSERT(X.FromText(f, src, part, raw, at) = X.InvalidRange);
+  part.start := 0; part.count := 1; ASSERT((X.FromText(never, src, part, raw, at) = X.BadFormat) & (at = -1) & (raw = Untouched));
+  n := Untouched; ASSERT((X.ToText(f, -1, dst, n) = X.NoSpace) & (n = Untouched)); FOR i := 0 TO 7 DO ASSERT(dst[i] = 7) END;   (* no room *)
+  ASSERT((X.ToText(f, 257, dst, n) = X.NoSpace) & (X.ToText(f, 256 + 8, dst, n) = X.Ok) & (n = 7) & (dst[7] = 7));   (* 1.00390625, 1.03125 *)
+  n := Untouched; ASSERT((X.ToText(f, 32768, dst, n) = X.BadNumber) & (X.ToText(never, 0, dst, n) = X.BadFormat) & (n = Untouched))
+END Texts;
+
+(* The result may be stored in the place of an operand. *)
+PROCEDURE SameVariable;
+VAR a, i, right: INTEGER; g: X.Format;
+BEGIN
+  ASSERT(X.Make(16, 8, f) = X.Ok);
+  FOR i := 0 TO 4 DO
+    a := 640;                                             (* 2.5 *)
+    CASE i OF 0: right := 1280; ASSERT(X.Add(f, a, a, a) = X.Ok) | 1: right := 0; ASSERT(X.Subtract(f, a, a, a) = X.Ok)
+    | 2: right := 1600; ASSERT(X.Multiply(f, a, a, a) = X.Ok) | 3: right := 256; ASSERT(X.Divide(f, a, a, a) = X.Ok)
+    | 4: right := 40; ASSERT(X.Make(16, 4, g) = X.Ok); ASSERT(X.Convert(f, a, g, a) = X.Ok) END;
+    ASSERT(a = right)
+  END;
+  (* -(-128) does not fit. *)
+  ASSERT((X.Subtract(f, 0, -32768, raw) = X.TooLarge) & (X.Divide(f, -32768, -256, raw) = X.TooLarge));
+  ASSERT(X.Divide(f, -32768, 256, raw) = X.Ok); ASSERT(raw = -32768)
+END SameVariable;
+
+(* The numbers that the README names. *)
+PROCEDURE Tables;
+VAR i: INTEGER;
+BEGIN
+  X.Defaults(o); o.overflow := X.Wrap; ASSERT(X.MakeWith(16, 0, o, f) = X.Ok);
+  ASSERT((X.FromReal(f, 40000.0, raw) = X.Ok) & (raw = -25536) & (X.FromReal(f, -40000.0, raw) = X.Ok) & (raw = 25536));
+  ASSERT(X.Make(16, 8, f) = X.Ok); ASSERT((X.FromReal(f, 0.1, raw) = X.Ok) & (raw = 26)); Says(26, "0.1015625"::bytes);
+  ASSERT(X.Make(16, 15, f) = X.Ok); Says(1, "0.000030517578125"::bytes); Says(32767, "0.999969482421875"::bytes);
+  FOR i := X.Refuse TO X.Wrap DO
+    o.overflow := i; ASSERT(X.MakeWith(16, 8, o, f) = X.Ok); raw := Untouched;
+    ASSERT((X.Divide(f, 5, 0, raw) = X.DivideByZero) & (X.Divide(f, 0, 0, raw) = X.DivideByZero) & (raw = Untouched))   (* in every mode *)
+  END
+END Tables;
+
+(* The sum of three products of 0.4999 steps each, rounded once and each time. *)
+PROCEDURE Sums;
+VAR whole: X.Format; i, sum, each: INTEGER;
+BEGIN
+  X.Defaults(o); o.rounding := X.HalfCeiling; ASSERT((X.MakeWith(16, 15, o, f) = X.Ok) & (X.Make(64, 30, whole) = X.Ok));
+  sum := 0; each := 0;
+  FOR i := 0 TO 2 DO INC(sum, 3 * 5461); ASSERT((X.Multiply(f, 3, 5461, raw) = X.Ok) & (X.Add(f, each, raw, each) = X.Ok)) END;
+  ASSERT((each = 0) & (X.Convert(whole, sum, f, raw) = X.Ok) & (raw = 1))
+END Sums;
+
+(* The results of FromText may be the fields of its own part. *)
+PROCEDURE OwnPart;
+VAR src: ARRAY 6 OF BYTE; part: Bytes.Range; at, i: INTEGER;
+BEGIN
+  ASSERT(X.Make(16, 8, f) = X.Ok); src := "x23.25"::bytes;
+  FOR i := 0 TO 3 DO
+    part.start := 1; part.count := 5; raw := Untouched; at := Untouched;
+    CASE i OF
+      0: ASSERT((X.FromText(f, src, part, raw, part.start) = X.Ok) & (raw = 5952) & (part.start = -1))   (* its own start *)
+    | 1: ASSERT((X.FromText(f, src, part, raw, part.count) = X.Ok) & (raw = 5952) & (part.count = -1))
+    | 2: ASSERT((X.FromText(f, src, part, part.start, at) = X.Ok) & (part.start = 5952) & (at = -1))
+    | 3: ASSERT((X.FromText(f, src, part, part.count, at) = X.Ok) & (part.count = 5952) & (at = -1))
+    END
+  END;
+  part.start := 0; part.count := 6; ASSERT((X.FromText(f, src, part, raw, part.count) = X.Syntax) & (part.count = 0))
+END OwnPart;
+
+PROCEDURE main(): INTEGER;
+BEGIN Temperature; Options; Sizes; Texts; SameVariable; Tables; Sums; OwnPart
+RETURN 0
+END main;
+END Main.

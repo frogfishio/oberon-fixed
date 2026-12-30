@@ -1,0 +1,21 @@
+MODULE Main;
+IMPORT Fixed, Text, Con := IO.Console;
+
+(* A filter with three taps. Samples and gains have 15 of 16 bits behind the point, so a whole product has 30. *)
+PROCEDURE main(): INTEGER;
+VAR q15, whole: Fixed.Format; o: Fixed.Options; i, sum, one, each, once, status: INTEGER; sample, gain: ARRAY 3 OF INTEGER;
+BEGIN
+  Fixed.Defaults(o); o.rounding := Fixed.HalfCeiling; o.overflow := Fixed.Saturate;
+  ASSERT((Fixed.MakeWith(16, 15, o, q15) = Fixed.Ok) & (Fixed.Make(64, 30, whole) = Fixed.Ok));
+  FOR i := 0 TO 2 DO sample[i] := 3; gain[i] := 5461 END;
+  sum := 0; each := 0;
+  FOR i := 0 TO 2 DO
+    sum := sum + sample[i] * gain[i];                                   (* a plain product, nothing is rounded *)
+    ASSERT(Fixed.Multiply(q15, sample[i], gain[i], one) = Fixed.Ok);    (* rounded, each time *)
+    ASSERT(Fixed.Add(q15, each, one, each) = Fixed.Ok)
+  END;
+  ASSERT(Fixed.Convert(whole, sum, q15, once) = Fixed.Ok);              (* rounded here, once *)
+  status := Con.PrintLine("rounded once: " + Text.FromInt(once) + ", each product rounded: " + Text.FromInt(each));
+  RETURN 0
+END main;
+END Main.

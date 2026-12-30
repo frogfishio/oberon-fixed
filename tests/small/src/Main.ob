@@ -1,0 +1,101 @@
+(* Every format of up to 8 bits, every rounding, every overflow, and every pair of numbers. The expected result comes from a fraction n / d of
+   plain INTEGERs and the definition of each rounding with DIV, which rounds down. The library works with sizes and signs instead. *)
+MODULE Main;
+IMPORT X := Fixed;
+
+CONST Untouched = 123456789;
+
+VAR f: X.Format; o: X.Options; least, greatest, bits, fraction: INTEGER;
+
+(* n / d as a number of a format from `low` to `high`. d > 0. *)
+PROCEDURE Expect(n, d, low, high: INTEGER; o: X.Options; VAR raw: INTEGER): INTEGER;
+VAR q, size, status: INTEGER;
+BEGIN
+  size := (2 * ABS(n) + d) DIV (2 * d); q := (2 * n + d) DIV (2 * d);           (* HalfUp without the sign, and HalfCeiling *)
+  IF o.rounding = X.Floor THEN q := n DIV d
+  ELSIF o.rounding = X.TowardZero THEN q := ABS(n) DIV d; IF n < 0 THEN q := -q END
+  ELSIF o.rounding = X.HalfUp THEN q := size; IF n < 0 THEN q := -q END
+  ELSIF o.rounding = X.HalfEven THEN IF ((2 * n + d) MOD (2 * d) = 0) & ODD(q) THEN DEC(q) END END;
+  status := X.Ok; raw := Untouched;
+  IF (q >= low) & (q <= high) THEN raw := q
+  ELSIF o.overflow = X.Refuse THEN status := X.TooLarge
+  ELSIF o.overflow = X.Wrap THEN raw := (q - low) MOD (high - low + 1) + low
+  ELSIF q < low THEN raw := low ELSE raw := high END
+RETURN status
+END Expect;
+
+PROCEDURE Pairs;
+VAR a, b, raw, right, status, n, d, unit: INTEGER;
+BEGIN
+  unit := LSL(1, fraction);
+  FOR a := least TO greatest DO
+    FOR b := least TO greatest DO
+      raw := Untouched; status := X.Multiply(f, a, b, raw);
+      ASSERT((status = Expect(a * b, unit, least, greatest, o, right)) & (raw = right));   (* a product *)
+      raw := Untouched; status := X.Divide(f, a, b, raw);
+      IF b = 0 THEN ASSERT((status = X.DivideByZero) & (raw = Untouched))
+      ELSE
+        n := a * unit; d := b; IF d < 0 THEN n := -n; d := -d END;
+        ASSERT((status = Expect(n, d, least, greatest, o, right)) & (raw = right))   (* a quotient *)
+      END;
+      IF o.rounding = X.HalfEven THEN                                                (* sums are not rounded *)
+        raw := Untouched; status := X.Add(f, a, b, raw);
+        ASSERT((status = Expect(a + b, 1, least, greatest, o, right)) & (raw = right));   (* a sum *)
+        raw := Untouched; status := X.Subtract(f, a, b, raw);
+        ASSERT((status = Expect(a - b, 1, least, greatest, o, right)) & (raw = right))   (* a difference *)
+      END
+    END
+  END
+END Pairs;
+
+(* REALs from beyond both ends of the format, in eighths of a step. *)
+PROCEDURE Reals;
+VAR k, raw, right, status: INTEGER; x, unit: REAL;
+BEGIN
+  unit := FLT(LSL(1, fraction));
+  FOR k := 8 * least - 100 TO 8 * greatest + 100 DO
+    raw := Untouched; status := X.FromReal(f, FLT(k) / 8.0 / unit, raw);
+    ASSERT((status = Expect(k, 8, least, greatest, o, right)) & (raw = right))   (* from a REAL *)
+  END;
+  FOR k := least TO greatest DO ASSERT((X.ToReal(f, k, x) = X.Ok) & (x = FLT(k) / unit)) END   (* to a REAL *)
+END Reals;
+
+(* Every number of this format as a number of every other. *)
+PROCEDURE Conversions;
+VAR to: X.Format; a, b, p, low, high, raw, right, status, n, d: INTEGER; other: X.Options;
+BEGIN
+  other := o;
+  FOR b := 2 TO 8 DO
+    FOR p := 0 TO b DO
+      other.unsigned := ODD(b + p); ASSERT(X.MakeWith(b, p, other, to) = X.Ok); ASSERT(X.Range(to, low, high) = X.Ok);
+      n := 1; d := 1; IF p > fraction THEN n := LSL(1, p - fraction) ELSE d := LSL(1, fraction - p) END;
+      FOR a := least TO greatest DO
+        raw := Untouched; status := X.Convert(f, a, to, raw);
+        ASSERT((status = Expect(a * n, d, low, high, other, right)) & (raw = right))   (* a conversion *)
+      END
+    END
+  END
+END Conversions;
+
+PROCEDURE main(): INTEGER;
+VAR sign: INTEGER;
+BEGIN
+  FOR sign := 0 TO 1 DO
+    X.Defaults(o); o.unsigned := sign = 0;
+    FOR bits := 1 + sign TO 8 DO
+      least := -sign * LSL(1, bits - 1); greatest := least + LSL(1, bits) - 1;
+      FOR fraction := 0 TO bits DO
+        o.rounding := X.HalfEven;
+        REPEAT
+          o.overflow := X.Refuse;
+          REPEAT
+            ASSERT(X.MakeWith(bits, fraction, o, f) = X.Ok); Pairs; Reals; Conversions; INC(o.overflow)
+          UNTIL o.overflow > X.Wrap;
+          INC(o.rounding)
+        UNTIL o.rounding > X.Floor
+      END
+    END
+  END
+RETURN 0
+END main;
+END Main.
